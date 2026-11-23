@@ -118,7 +118,7 @@ Answer an open gate's questions as this pane. Answer values must be option VALUE
 ### gate_list
 
 <!-- mcp-lint: allow -->
-List gates in all statuses unless open is true, optionally filtered by subject prefix or kind and capped by limit. Pass the previous response's cursor to continue paging; an empty gates array means there is nothing more to page.
+List gates in all statuses unless open is true, which lists the unanswered ones (open and parked), optionally filtered by subject prefix or kind and capped by limit. Pass the previous response's cursor to continue paging; an empty gates array means there is nothing more to page.
 
 ```json
 {
@@ -3723,7 +3723,7 @@ File a bug report or feature request in the operator's Linear SUPPORT team for t
 ### whoami
 
 <!-- mcp-lint: allow -->
-Report this session's identity as the other tools see it: its Claude Code session id, herdr pane, the chat identity every chat_* tool acts as, as its name (what others see and type) and its handle (the id the tools send; null, with a sign-in hint, when this session has no chat session file), and the herd id, job and room when this is a herd worker. Reads only this server's environment and the session file, so it shows what the tools would act as, not live presence.
+Report this session's identity as the chat tools see it: the Claude Code session id the Claude process that started this server is on now (it changes on /clear), herdr pane, the chat identity every chat_* tool acts as, as its name (what others see and type) and its handle (the id the tools send; null, with a sign-in hint, when this session has no chat session file), and the herd id, job and room when this is a herd worker. Reads only this server's environment, its parent Claude's session registry entry and the session file, so it shows what the tools would act as, not live presence.
 
 ```json
 {
