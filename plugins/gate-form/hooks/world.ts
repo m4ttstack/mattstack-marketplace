@@ -76,6 +76,7 @@ export type Wait = { argv: readonly string[]; env?: Record<string, string>; end:
 
 const SETTING_ARGS = ['settings', 'get', 'rt.gates.kitForm', '--json']
 const isSettingRead = (argv: readonly string[]) => argv.slice(1).join(' ') === SETTING_ARGS.join(' ')
+const isHerdr = (name?: string) => name === 'herdr' || name?.endsWith('/herdr') === true
 const isGateList = (argv: readonly string[]) => argv.slice(1).join(' ') === 'gate list --json'
 
 function settingReply(setting: Setting): Ran {
@@ -100,6 +101,10 @@ export type WorldOptions = {
   holdWaits?: boolean
   // Files `$.fs.read` finds, by absolute path; any other read rejects as missing.
   files?: Record<string, string>
+  // How herdr answers `herdr pane ...`; a herdr that has the blocker verbs succeeds.
+  herdr?: Answer
+  // When herdr's socket was bound, which a server taking over changes; undefined while there is none.
+  socket?: () => number | undefined
 }
 
 // What sits beneath the plugin: the pane list, the mattstack tool, `rt`, `deck`, `open`, herdr, the prompt and the session.
@@ -111,11 +116,12 @@ export function world(on: On, opts: WorldOptions = {}) {
   const sent: string[] = []
   const opened: string[] = []
   const bells: string[][] = []
+  const blockers: string[][] = []
   const deckRuns: string[][] = []
   const waits: Wait[] = []
   const toasts: string[] = []
   const registered: string[] = []
-  const state = { setting: opts.setting ?? 'on', settingReads: 0, lists: 0, listFails: false, sessionIdFails: false, submitDrops: false, deck: opts.deck === undefined ? DECK_TABLE : opts.deck }
+  const state = { setting: opts.setting ?? 'on', settingReads: 0, lists: 0, listFails: false, sessionIdFails: false, holdSetting: undefined as Promise<void> | undefined, submitDrops: false, deck: opts.deck === undefined ? DECK_TABLE : opts.deck }
   const clock = mock.clock(on, { now: 1_000_000 })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/Users/tester/repo' }))
@@ -124,6 +130,12 @@ export function world(on: On, opts: WorldOptions = {}) {
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
     return { value: text }
   })
+  on('fs.stat', () => {
+    const mtimeMs = opts.socket?.()
+    if (mtimeMs === undefined) throw new Error('ENOENT: no socket')
+    return { value: { kind: 'other' as const, size: 0, mtimeMs, isLink: false } }
+  })
+  on('classic.SessionStart', () => ({}))
   on('tool.register', (_, e) => {
     registered.push(`tool:${e.name}`)
     return { value: { tool: `mcp__gate-form__${e.name}` } }
@@ -146,6 +158,7 @@ export function world(on: On, opts: WorldOptions = {}) {
     return { value: undefined }
   })
   on('ui.panes', () => ({ value: [...panes].map(([id, title]) => ({ id, title, isShown: true, isFocused: false, isPlaced: true })) }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => {
     if (state.sessionIdFails) throw new Error('no session bound')
     return { value: SESSION }
@@ -164,6 +177,7 @@ export function world(on: On, opts: WorldOptions = {}) {
   on('process.run', async (_, e) => {
     if (isSettingRead(e.argv)) {
       state.settingReads += 1
+      if (state.holdSetting) await state.holdSetting
       return settingReply(state.setting)
     }
     if (isGateList(e.argv)) {
@@ -179,7 +193,13 @@ export function world(on: On, opts: WorldOptions = {}) {
       opened.push(e.argv[1] ?? '')
       return ok('')
     }
-    if (e.argv[0] === 'herdr') {
+    // Kept in the order herdr finishes them, so a run that overtook an earlier one shows out of order.
+    if (isHerdr(e.argv[0]) && e.argv[1] === 'pane') {
+      const answer = (await opts.herdr?.(e.argv)) ?? ok('')
+      if (!('deny' in answer)) blockers.push([...e.argv])
+      return answer
+    }
+    if (isHerdr(e.argv[0])) {
       bells.push([...e.argv])
       return ok('')
     }
@@ -199,7 +219,7 @@ export function world(on: On, opts: WorldOptions = {}) {
     if (stdout) yield { stream: 'stdout' as const, text: stdout }
     return { value: { code, signal: null } }
   })
-  return { panes, calls, ran, sent, opened, bells, deckRuns, waits, toasts, registered, state, clock }
+  return { panes, calls, ran, sent, opened, bells, blockers, deckRuns, waits, toasts, registered, state, clock }
 }
 
 export const startSession = ($: Engine) => $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)

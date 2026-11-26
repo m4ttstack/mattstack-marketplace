@@ -89,7 +89,9 @@ r="$(run "$STOP")"
 case "$r" in exit=2*20260901-000002-bbbb-2*) echo "ok   running run exits 2 naming the run";; *) echo "FAIL running run exits 2 naming the run"; echo "       got : $r"; fails=$((fails+1));; esac
 case "$r" in *"stage \`ship\`"*) echo "ok   message names the stage";; *) echo "FAIL message names the stage"; fails=$((fails+1));; esac
 case "$r" in *"Five exits"*) echo "ok   message lists the exits";; *) echo "FAIL message lists the exits"; fails=$((fails+1));; esac
-case "$r" in *"gate_ask"*"run_hold"*"run_close"*) echo "ok   message names the gate and run tools";; *) echo "FAIL message names the gate and run tools"; fails=$((fails+1));; esac
+case "$r" in *"needs no exit, and never run_hold"*) echo "ok   message says a background wait needs no hold";; *) echo "FAIL message says a background wait needs no hold"; fails=$((fails+1));; esac
+case "$r" in *"always a gate"*"never run_hold"*) echo "ok   message says a pending decision is a gate";; *) echo "FAIL message says a pending decision is a gate"; fails=$((fails+1));; esac
+case "$r" in *"gate_ask"*"run_close"*"run_hold"*) echo "ok   message names the gate and run tools";; *) echo "FAIL message names the gate and run tools"; fails=$((fails+1));; esac
 case "$r" in *"field set"*) echo "FAIL message never has the agent hand-write a run field"; fails=$((fails+1));; *) echo "ok   message never has the agent hand-write a run field";; esac
 case "$r" in *"out=") echo "ok   no stdout on block";; *) echo "FAIL no stdout on block"; fails=$((fails+1));; esac
 
@@ -241,9 +243,52 @@ transcript "$T" 5 agent-launched agent-removed
 r="$(run "$(stop_with "$T")")"
 case "$r" in exit=2*) echo "ok   delivered agent notification exits 2";; *) echo "FAIL delivered agent notification exits 2"; echo "       got : $r"; fails=$((fails+1));; esac
 
+transcript "$T" 5 agent-launched agent-removed agent-resumed
+check "an agent resumed after delivery exits 0" "exit=0 err= out=" "$(run "$(stop_with "$T")")"
+
+transcript "$T" 5 agent-launched agent-removed agent-resumed agent-removed
+r="$(run "$(stop_with "$T")")"
+case "$r" in exit=2*) echo "ok   delivered notification of a resumed agent exits 2";; *) echo "FAIL delivered notification of a resumed agent exits 2"; echo "       got : $r"; fails=$((fails+1));; esac
+
+transcript "$T" 5 agent-launched agent-removed agent-resumed-sidechain
+r="$(run "$(stop_with "$T")")"
+case "$r" in exit=2*) echo "ok   a sidechain resume is not a pending agent";; *) echo "FAIL a sidechain resume is not a pending agent"; echo "       got : $r"; fails=$((fails+1));; esac
+
+transcript "$T" 5 agent-launched agent-removed agent-resume-refused
+r="$(run "$(stop_with "$T")")"
+case "$r" in exit=2*) echo "ok   a refused resume is not a pending agent";; *) echo "FAIL a refused resume is not a pending agent"; echo "       got : $r"; fails=$((fails+1));; esac
+
 transcript "$T" 5 bash-background
 r="$(run "$(stop_with "$T")")"
 case "$r" in exit=2*) echo "ok   background shell task alone exits 2";; *) echo "FAIL background shell task alone exits 2"; echo "       got : $r"; fails=$((fails+1));; esac
+
+# A background sleep ends by itself, so it is a wait; any other shell is not.
+transcript "$T" 1 sleep-call sleep-background
+check "pending background sleep exits 0" "exit=0 err= out=" "$(run "$(stop_with "$T")")"
+
+transcript "$T" 15 sleep-long-call sleep-background
+check "pending twenty minute sleep exits 0" "exit=0 err= out=" "$(run "$(stop_with "$T")")"
+
+transcript "$T" 121 sleep-endless-call sleep-background
+r="$(run "$(stop_with "$T")")"
+case "$r" in exit=2*) echo "ok   a sleep past the age bound exits 2";; *) echo "FAIL a sleep past the age bound exits 2"; echo "       got : $r"; fails=$((fails+1));; esac
+
+# A killed pane writes no removal line, so a sleep past its own length is over.
+transcript "$T" 5 sleep-call sleep-background
+r="$(run "$(stop_with "$T")")"
+case "$r" in exit=2*) echo "ok   a background sleep past its length exits 2";; *) echo "FAIL a background sleep past its length exits 2"; echo "       got : $r"; fails=$((fails+1));; esac
+
+transcript "$T" 1 sleep-call sleep-background sleep-removed
+r="$(run "$(stop_with "$T")")"
+case "$r" in exit=2*) echo "ok   finished background sleep exits 2";; *) echo "FAIL finished background sleep exits 2"; echo "       got : $r"; fails=$((fails+1));; esac
+
+transcript "$T" 1 sleep-chained-call sleep-background
+r="$(run "$(stop_with "$T")")"
+case "$r" in exit=2*) echo "ok   a background sleep chained to another command exits 2";; *) echo "FAIL a background sleep chained to another command exits 2"; echo "       got : $r"; fails=$((fails+1));; esac
+
+transcript "$T" 1 sleep-sidechain-call sleep-background-sidechain
+r="$(run "$(stop_with "$T")")"
+case "$r" in exit=2*) echo "ok   a sidechain sleep is not a pending task";; *) echo "FAIL a sidechain sleep is not a pending task"; echo "       got : $r"; fails=$((fails+1));; esac
 
 # A tool result that merely quotes the backgrounding sentence is not a pending task.
 transcript "$T" 5 read-quotes-background

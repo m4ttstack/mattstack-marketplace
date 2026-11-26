@@ -377,14 +377,24 @@ function hotkeyChoices(els, spec) {
 }
 // mods/gate-form/src/gate/bell.ts
 var BODY_MAX = 140;
-function bellArgs(cwd, questions) {
+function bellArgs(cwd, questions, sound) {
   const who = cwd.replace(/\/+$/, "").split("/").at(-1) || "claude";
   let body = (questions[0]?.label ?? "").split(/\s+/).filter(Boolean).join(" ") || "needs an answer";
   if (body.length > BODY_MAX)
     body = `${body.slice(0, BODY_MAX - 3)}...`;
   if (questions.length > 1)
     body += `  (+${questions.length - 1} more)`;
-  return ["herdr", "notification", "show", `${who} needs you`, "--body", body, "--sound", "request"];
+  return ["notification", "show", `${who} needs you`, "--body", body, "--sound", sound];
+}
+
+// mods/gate-form/src/gate/blocker.ts
+var BLOCKER_SOURCE = "mattstack:gate";
+var BLOCKER_MESSAGE_MAX = 80;
+function raiseArgs(paneId, message) {
+  return ["pane", "report-blocker", paneId, "--source", BLOCKER_SOURCE, "--message", message];
+}
+function clearArgs(paneId) {
+  return ["pane", "clear-blocker", paneId, "--source", BLOCKER_SOURCE];
 }
 
 // mods/gate-form/src/gate/board.ts
@@ -445,6 +455,16 @@ function currentForm(list) {
   return list.find((f) => f.status === "open") ?? list.at(-1);
 }
 var openCount = (list) => list.filter((f) => f.status === "open").length;
+function waitingTitle(list, max = Infinity) {
+  const form = currentForm(list);
+  if (form?.status !== "open")
+    return null;
+  const more = openCount(list) - 1;
+  const rest = more > 0 ? `, ${more} more waiting` : "";
+  const title = [...form.title];
+  const room = max - rest.length;
+  return (title.length > room ? `${title.slice(0, room - 1).join("")}…` : form.title) + rest;
+}
 function addForm(list, form, supersededId) {
   const replaces = (f) => f.gateId === undefined ? form.gateId === undefined && f.source === form.source : f.gateId === form.gateId || f.gateId === supersededId;
   const at = list.findIndex(replaces);
@@ -474,6 +494,37 @@ function fromLegacy(old) {
   return [{ ...rest, source: "ask", questions: old.questions.map((q) => ({ ...q, other: true })) }];
 }
 var knownForms = (list) => list.filter((f) => f.source === "gate" || f.source === "ask" || f.source === "plugin");
+
+// mods/gate-form/src/gate/run.ts
+var START_FAILURE_MS = 2000;
+
+class Overran extends Error {
+}
+async function runFirst($, names, args, timeoutMs) {
+  let failure;
+  for (const name of names) {
+    const started = await $.clock.now();
+    try {
+      return await $.process.run([name, ...args], { timeoutMs });
+    } catch (error) {
+      if (await $.clock.now() - started >= START_FAILURE_MS)
+        throw new Overran(`${name} overran`);
+      failure = error;
+    }
+  }
+  throw failure;
+}
+
+// mods/gate-form/src/gate/herdr.ts
+var HERDR_TIMEOUT_MS = 5000;
+function herdrBins(from) {
+  const names = [from.bin, "herdr", from.home && `${from.home}/.local/bin/herdr`];
+  return [...new Set(names.filter((name) => !!name))];
+}
+async function runHerdr($, args) {
+  const names = herdrBins({ bin: await $.env.get("HERDR_BIN_PATH"), home: await $.env.get("HOME") });
+  return runFirst($, names, args, HERDR_TIMEOUT_MS);
+}
 
 // mods/gate-form/src/form/state.ts
 var WRITE_IN = "__other__";
@@ -516,16 +567,14 @@ var GO_BACK = "go-back:";
 var canChat = (form) => form.source !== "plugin";
 var isSinglePage = (form) => form.source === "plugin";
 var isConfirm = (form) => form.confirm === true;
-var isOneQuestion = (form) => !isSinglePage(form) && form.questions.length === 1 && menuRows(form).length === 0;
+var isOneQuestion = (form) => !isSinglePage(form) && form.questions.length === 1;
 var isReview = (form, s) => !isSinglePage(form) && s.page === form.questions.length;
+var isSubmitPage = (form, s) => isReview(form, s) || isOneQuestion(form) && s.page === 0;
 var isOnNav = (form, s) => s.onNav === true || isReview(form, s);
 function navIds(form, s) {
-  const ids = s.page > firstPage(s) && !isReview(form, s) ? ["back", "next"] : ["next"];
-  if (isReview(form, s) && menuRows(form).length > 0)
-    ids.push("more");
-  if (canChat(form))
-    ids.push("chat");
-  return ids;
+  const hasBack = s.page > firstPage(s) && !isReview(form, s);
+  const more = isSubmitPage(form, s) && menuRows(form).length > 0 ? ["more"] : [];
+  return [...hasBack ? ["back", "next", ...more] : [...more, "next"], ...canChat(form) ? ["chat"] : []];
 }
 function navAtOf(form, s) {
   return navIds(form, s).includes(s.navAt) ? s.navAt : "next";
@@ -596,12 +645,13 @@ function goTo(form, s, page) {
 }
 var firstPage = (s) => s.contextPaged ? -1 : 0;
 var isContextPage = (s) => s.page < 0;
-function advance(form, s) {
+function accepted(form, s) {
   const i = s.page;
   const q = form.questions[i];
   const accepts = q !== undefined && (q.multi ? s.picked[i].length > 0 : s.chosen[i] !== undefined);
-  return goTo(form, accepts ? { ...s, answered: markAnswered(s, i) } : s, i + 1);
+  return accepts ? { ...s, answered: markAnswered(s, i) } : s;
 }
+var advance = (form, s) => goTo(form, accepted(form, s), s.page + 1);
 function moveCursor(form, s, by) {
   const q = form.questions[s.page];
   const count = q ? choicesOf(q).length : 0;
@@ -673,24 +723,16 @@ function deleteChar(s) {
 // mods/gate-form/src/gate/reply.ts
 var REPLY_TAG = "[gate-form] ";
 var json = (value) => `\`\`\`json
-${JSON.stringify(value, null, 2)}
+${JSON.stringify(value)}
 \`\`\``;
 function agentReply(form, outcome) {
-  const total = form.questions.length;
   if (outcome.status === "answered") {
     const count = Object.keys(outcome.answers).length;
-    return [
-      `${REPLY_TAG}The user answered "${form.title}" (${count} of ${total} questions).`,
-      `Form ${form.id}. Answers by question id; an unanswered question is left out:`,
-      json(outcome.answers)
-    ].join(`
+    return [`${REPLY_TAG}The user answered "${form.title}" (form ${form.id}, ${count} of ${form.questions.length} questions):`, json(outcome.answers)].join(`
 `);
   }
-  return [
-    `${REPLY_TAG}The user set "${form.title}" aside to chat about it first.`,
-    `Form ${form.id} is closed; any gate it stands for stays open. Talk it through with them, then ask again. What they had answered so far:`,
-    json(outcome.draft)
-  ].join(`
+  const aside = `${REPLY_TAG}The user set "${form.title}" aside to chat about it first. Form ${form.id} is closed; any gate it stands for stays open. Talk it through with them, then ask again.`;
+  return Object.keys(outcome.draft).length === 0 ? aside : [`${aside} Answered so far:`, json(outcome.draft)].join(`
 `);
 }
 var GATE_INSTRUCTION = (gateId) => `The gate is open in the kit form. Open any boards first (per \`boards_to_open\`), then end your turn holding at gate \`${gateId}\`. The answer arrives as your next input.`;
@@ -929,25 +971,38 @@ function answerOutcome(stdout, session, by = "pane") {
   return answer.by === by && answer.session === session ? "recorded" : "elsewhere";
 }
 
+// mods/gate-form/src/gate/row.ts
+var TEXT_MAX = 80;
+function oneLine(text) {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > TEXT_MAX ? `${line.slice(0, TEXT_MAX - 1)}…` : line;
+}
+var fields = (value) => typeof value === "object" && value !== null ? value : {};
+function questionCount(input) {
+  const lists = [input.questions, fields(input.source).questions];
+  return lists.find(Array.isArray)?.length;
+}
+function rowInput(input) {
+  if (typeof input !== "object" || input === null || Array.isArray(input))
+    return input;
+  const row = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (key === "context")
+      continue;
+    if (typeof value === "string")
+      row[key] = oneLine(value);
+    else if (typeof value === "number" || typeof value === "boolean")
+      row[key] = value;
+  }
+  const questions = questionCount(input);
+  return questions === undefined ? row : { ...row, questions };
+}
+
 // mods/gate-form/src/gate/rt.ts
 var RT_TIMEOUT_MS = 15000;
-var START_FAILURE_MS = 2000;
-var RT_OVERRAN = "rt overran";
 async function runRt($, args, timeoutMs = RT_TIMEOUT_MS) {
   const home = await $.env.get("HOME");
-  const names = ["rt", `${home ?? ""}/.local/bin/rt`];
-  let failure;
-  for (const rt of names) {
-    const started = await $.clock.now();
-    try {
-      return await $.process.run([rt, ...args], { timeoutMs });
-    } catch (error) {
-      if (await $.clock.now() - started >= START_FAILURE_MS)
-        throw new Error(RT_OVERRAN);
-      failure = error;
-    }
-  }
-  throw failure;
+  return runFirst($, ["rt", `${home ?? ""}/.local/bin/rt`], args, timeoutMs);
 }
 function rtError(ran) {
   const said = (ran.stderr.trim() || ran.stdout.trim()).replace(/^rt gate: /, "");
@@ -1088,6 +1143,10 @@ var watching = new Set;
 var WAIT_RETRY_MS = [1000, 5000, 15000];
 var answering = new Set;
 var deck = {};
+var blocker = { isRaised: false, chain: Promise.resolve(), again: 0 };
+var SOCKET_CHECK_MS = 5000;
+var RAISES = 3;
+var END_MARGIN_MS = 250;
 var asked = new Map;
 var queued = [];
 var WAIT_MS = 5000;
@@ -1098,24 +1157,102 @@ async function readForms($) {
   const forms = knownForms(await read($, formsAtom));
   return forms.length > 0 ? forms : fromLegacy(await read($, legacyAtom));
 }
+var blockerTitle = (list) => waitingTitle(list, BLOCKER_MESSAGE_MAX);
 async function writeForms($, change) {
   const legacy = fromLegacy(await read($, legacyAtom));
   let written = [];
   await update($, formsAtom, (stored) => {
     const list = knownForms(stored);
-    return written = change(list.length > 0 || legacy.length === 0 ? list : legacy);
+    written = change(list.length > 0 || legacy.length === 0 ? list : legacy);
+    blocker.target = blockerTitle(written);
+    return written;
   });
+  syncBlocker($);
   if (legacy.length > 0)
     await update($, legacyAtom, () => null);
   return written;
 }
+async function herdrPane($) {
+  if (await $.env.get("HERDR_ENV") !== "1")
+    return;
+  return await $.env.get("HERDR_PANE_ID") || undefined;
+}
+function syncBlocker($, target = () => blocker.target) {
+  blocker.chain = blocker.chain.then(() => tellHerdr($, target())).catch(() => {
+    return;
+  });
+  return blocker.chain;
+}
+async function tellHerdr($, target) {
+  if (target === undefined || target === blocker.shown)
+    return;
+  blocker.shown = target;
+  const pane = await herdrPane($);
+  if (!pane)
+    return;
+  if (target === null) {
+    stopWatch();
+    const ran = await runHerdr($, clearArgs(pane)).catch(() => {
+      return;
+    });
+    blocker.isRaised = false;
+    if (ran?.exitCode !== 0)
+      blocker.shown = undefined;
+    return;
+  }
+  await startWatch($);
+  await raise($, pane, target);
+}
+async function raise($, pane, message) {
+  const ran = await runHerdr($, raiseArgs(pane, message)).catch(() => {
+    return;
+  });
+  blocker.isRaised = ran?.exitCode === 0;
+}
+async function socketBoundAt($, socket) {
+  const stat = await $.fs.stat(socket).catch(() => {
+    return;
+  });
+  return stat?.mtimeMs;
+}
+async function startWatch($) {
+  if (blocker.watch)
+    return;
+  const socket = await $.env.get("HERDR_SOCKET_PATH");
+  if (!socket)
+    return;
+  blocker.boundAt = await socketBoundAt($, socket);
+  blocker.watch = $.clock.every(SOCKET_CHECK_MS, () => void checkSocket($, socket).catch(() => {
+    return;
+  }));
+}
+function stopWatch() {
+  blocker.watch?.cancel();
+  blocker.watch = undefined;
+  blocker.again = 0;
+}
+async function checkSocket($, socket) {
+  const boundAt = await socketBoundAt($, socket);
+  if (boundAt === undefined)
+    return;
+  if (boundAt !== blocker.boundAt)
+    blocker.again = RAISES;
+  blocker.boundAt = boundAt;
+  if (blocker.again === 0)
+    return;
+  blocker.again -= 1;
+  blocker.chain = blocker.chain.then(async () => {
+    const pane = await herdrPane($);
+    if (pane && blocker.watch && typeof blocker.shown === "string")
+      await raise($, pane, blocker.shown);
+  }).catch(() => {
+    return;
+  });
+}
 async function waitingForm($) {
   const forms = await readForms($);
-  const form = currentForm(forms);
-  if (!form || form.status !== "open")
-    return;
-  const more = openCount(forms) - 1;
-  return { formId: form.id, title: more > 0 ? `${form.title}, ${more} more waiting` : form.title };
+  const title = waitingTitle(forms);
+  return title === null ? undefined : { formId: currentForm(forms).id, title };
 }
 async function setKeysInForm($, value) {
   if (await read($, keysAtom) !== value)
@@ -1149,7 +1286,7 @@ async function readSetting($) {
     setting.isOn = false;
   }
 }
-var failureText = (failure) => failure instanceof Error && failure.message === RT_OVERRAN ? `rt took longer than ${RT_TIMEOUT_MS / 1000}s, so the answer may already be recorded. Submit again to check.` : `Not recorded: rt could not run (${failure instanceof Error ? failure.message : String(failure)}).`;
+var failureText = (failure) => failure instanceof Overran ? `rt took longer than ${RT_TIMEOUT_MS / 1000}s, so the answer may already be recorded. Submit again to check.` : `Not recorded: rt could not run (${failure instanceof Error ? failure.message : String(failure)}).`;
 async function answerGate($, form, answers) {
   const gateId = form.gateId ?? "";
   answering.add(form.id);
@@ -1263,10 +1400,15 @@ async function endAsk($, id, outcome, note) {
     return;
   }
   const status = "value" in outcome ? "answered" : "cancelled";
-  const forms = await writeForms($, (list) => patchForm(list, id, { status, ...note && { note } }));
   const next = queued.shift();
+  const forms = await writeForms($, (list) => {
+    const ended = patchForm(list, id, { status, ...note && { note } });
+    return next ? addForm(ended, next) : ended;
+  });
   if (next)
-    await openAsk($, next);
+    await revealForm($, forms, next).catch(() => {
+      return;
+    });
   else
     await showCurrent($, forms);
 }
@@ -1291,16 +1433,25 @@ async function closeOrphans($) {
   $.ui.invalidate("ui.render");
 }
 async function openForm($, form, supersededId) {
-  await writeForms($, (list) => addForm(list, form, supersededId));
-  const shown = currentForm(await readForms($));
-  const title = shown?.title ?? form.title;
+  let wasOpen = false;
+  const forms = await writeForms($, (list) => {
+    wasOpen = openCount(list) > 0;
+    return addForm(list, form, supersededId);
+  });
+  await revealForm($, forms, form);
+  return wasOpen;
+}
+async function revealForm($, forms, form) {
+  const title = currentForm(forms)?.title ?? form.title;
   if (!await showPane($, GATE_PANE, title))
     $.ui.toast(`${title} is waiting: press Show above the prompt`);
 }
-async function ringBell($, form) {
-  if (await $.env.get("HERDR_ENV") !== "1" || !await $.env.get("HERDR_PANE_ID"))
+async function ringBell($, form, wasOpen) {
+  if (!await herdrPane($))
     return;
-  await $.process.run(bellArgs(await $.session.cwd(), form.questions), { timeoutMs: QUICK_TIMEOUT_MS }).catch(() => {
+  await blocker.chain;
+  const sound = wasOpen || !blocker.isRaised ? "request" : "none";
+  await runHerdr($, bellArgs(await $.session.cwd(), form.questions, sound)).catch(() => {
     return;
   });
 }
@@ -1360,10 +1511,10 @@ function watchGate($, gateId, retry = 0) {
     } catch {}
   })();
 }
-async function gateOpened($, form) {
+async function gateOpened($, form, wasOpen) {
   if (form.gateId)
     watchGate($, form.gateId);
-  ringBell($, form);
+  ringBell($, form, wasOpen);
 }
 async function readDeck($) {
   const home = await $.env.get("HOME");
@@ -1414,12 +1565,17 @@ async function restore($) {
       fresh.push(form);
   }
   const added = [];
-  const forms = await writeForms($, (list) => fresh.reduce((acc, form) => {
-    if (acc.some((f) => f.gateId === form.gateId))
-      return acc;
-    added.push(form);
-    return addForm(acc, form);
-  }, list));
+  let wasOpen = false;
+  const forms = await writeForms($, (list) => {
+    added.length = 0;
+    wasOpen = openCount(list) > 0;
+    return fresh.reduce((acc, form) => {
+      if (acc.some((f) => f.gateId === form.gateId))
+        return acc;
+      added.push(form);
+      return addForm(acc, form);
+    }, list);
+  });
   const onBoard = (await read($, boardAtom)).map((b) => b.gateId);
   const newlyOnBoard = undrawable.filter((u) => !onBoard.includes(u.gate.gateId) && !forms.some((f) => f.gateId === u.gate.gateId));
   if (newlyOnBoard.length > 0)
@@ -1446,17 +1602,17 @@ async function restore($) {
   }
   if ((await read($, boardAtom)).length > 0)
     await readDeck($);
-  for (const form of added)
-    ringBell($, form);
+  for (const [i, form] of added.entries())
+    ringBell($, form, wasOpen && i === 0);
   $.ui.invalidate("ui.render");
 }
 function canDraw(e) {
   if (!setting.isOn)
     return false;
-  const surface = drawn.surface;
   const args = e;
-  return e.agentId === undefined && args.handBack !== true && (surface === "terminal" || surface === "desktop");
+  return e.agentId === undefined && args.handBack !== true && drawsForm(drawn.surface);
 }
+var drawsForm = (surface) => surface === "terminal" || surface === "desktop";
 var textOf = (out) => {
   if (typeof out.text === "string")
     return out.text;
@@ -1511,8 +1667,7 @@ async function showKitGate($, form, gate, supersededId) {
     await sendToBoard($, gate, form, supersededId);
     return "board";
   }
-  await openForm($, form, supersededId);
-  await gateOpened($, form);
+  await gateOpened($, form, await openForm($, form, supersededId));
   return "form";
 }
 async function takeSpilled($, e, out, text, title, kindText) {
@@ -1585,6 +1740,7 @@ function boardBand($, e, rest, board) {
   }, band, rest);
 }
 async function turnOn($) {
+  $.ui.invalidate("ui.render");
   await $.tool.register({ name: TOOL, description: TOOL_DESCRIPTION, inputSchema: INPUT_SCHEMA, isDeferred: false }).catch(() => {
     return;
   });
@@ -1606,6 +1762,37 @@ function register(on) {
     await closeOrphans($).catch(() => {
       return;
     });
+    readForms($).then((forms) => {
+      if (blocker.target === undefined)
+        blocker.target = blockerTitle(forms);
+      blocker.again = RAISES - 1;
+      return syncBlocker($);
+    }).catch(() => {
+      return;
+    });
+    return next(e);
+  });
+  on("classic.SessionStart", async ($, e, next) => {
+    const started = await next(e);
+    if (e.source === "clear" || e.source === "resume") {
+      writeForms($, (list) => list).then(() => blocker.chain).then(() => {
+        blocker.again = RAISES - 1;
+      }).catch(() => {
+        return;
+      });
+    }
+    return started;
+  });
+  on("session.end", async ($, e, next) => {
+    const cleared = syncBlocker($, () => null);
+    const boundMs = Math.min(QUICK_TIMEOUT_MS, next.budget.remainingMs - END_MARGIN_MS);
+    if (boundMs > 0) {
+      const stop = new AbortController;
+      await Promise.race([cleared, $.clock.sleep(boundMs, { signal: stop.signal }).catch(() => {
+        return;
+      })]);
+      stop.abort();
+    }
     return next(e);
   });
   on("tool.call", { tool: "mcp__gate-form__ask" }, async ($, e) => {
@@ -1619,12 +1806,19 @@ function register(on) {
       return { deny: form };
     await openForm($, form);
     return {
-      result: `Form ${form.id} is open in the pane with ${form.questions.length} questions. End your turn now: the user's answers arrive as your next input, as JSON keyed by question id.`
+      result: `Form ${form.id} is open in the pane with ${form.questions.length} questions. End your turn now: the user's answers arrive as your next input, as JSON keyed by question id; an unanswered question is left out.`
     };
   });
   on("tool.call", { tool: "mcp__plugin_mattstack_mattstack__gate_ask" }, ($, e, next) => takeGate($, e, next)).catch(($, e, next) => next(e));
   on("tool.call", { tool: "mcp__plugin_mattstack_mattstack__gate_open" }, ($, e, next) => takeGate($, e, next)).catch(($, e, next) => next(e));
   on("tool.call", { tool: "mcp__plugin_mattstack_mattstack__herd_gate_present" }, ($, e, next) => takeGate($, e, next, true)).catch(($, e, next) => next(e));
+  on("ui.render", { component: "ToolUse", props: { tool: ["mcp__gate-form__ask", "mcp__plugin_mattstack_mattstack__gate_ask", "mcp__plugin_mattstack_mattstack__gate_open"] } }, ($, e, next) => {
+    const { input, isExpanded } = e.props;
+    const isHandBack = input?.handBack === true;
+    if (!setting.isOn || isExpanded || isHandBack || !drawsForm(e.surface))
+      return next(e);
+    return next({ ...e, props: { ...e.props, input: rowInput(input) } });
+  });
   on("prompt.edit", async ($, e, next) => {
     await setKeysInForm($, false);
     return next(e);
